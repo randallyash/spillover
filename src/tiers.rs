@@ -155,6 +155,8 @@ pub async fn build(
                 built.context_window = tier
                     .context_window
                     .unwrap_or_else(|| class.default_context_window());
+                built.max_spills_per_session = tier.max_spills_per_session;
+                built.max_session_tokens = tier.max_session_tokens;
                 tiers.push(built);
             }
             TierKind::Cli => {
@@ -186,6 +188,8 @@ pub async fn build(
                 built.context_window = tier
                     .context_window
                     .unwrap_or_else(|| class.default_context_window());
+                built.max_spills_per_session = tier.max_spills_per_session;
+                built.max_session_tokens = tier.max_session_tokens;
                 tiers.push(built);
             }
         }
@@ -212,7 +216,11 @@ pub async fn build(
 
 /// The chain, in order, once the tiers have been built.
 pub fn chain(config: &Config, tiers: Vec<Tier>) -> Option<FallbackChain> {
-    FallbackChain::new(tiers, config.general.sticky_fallback)
+    let mut chain = FallbackChain::new(tiers, config.general.sticky_fallback)?;
+    chain.set_unreachable_cooldown(std::time::Duration::from_secs(
+        config.general.unreachable_cooldown_secs,
+    ));
+    Some(chain)
 }
 
 #[cfg(test)]

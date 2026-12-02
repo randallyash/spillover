@@ -330,6 +330,56 @@ struct Loop {
     /// Exact prompt token count reported by the active tier on its most recent
     /// request, used alongside the char-based estimate for auto-compression.
     last_prompt_tokens: Option<u64>,
+    /// Per-tier session spend and spill counts for frontier guardrails.
+    budgets: TierBudgets,
+}
+
+#[derive(Default)]
+struct TierBudgets {
+    spills: std::collections::HashMap<String, u32>,
+    tokens: std::collections::HashMap<String, u64>,
+}
+
+impl TierBudgets {
+    fn clear(&mut self) {
+        self.spills.clear();
+        self.tokens.clear();
+    }
+
+    fn record_usage(&mut self, tier_id: &str, usage: Usage) {
+        let added = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+        *self.tokens.entry(tier_id.to_string()).or_insert(0) += added;
+    }
+
+    fn record_spill(&mut self, tier_id: &str) {
+        *self.spills.entry(tier_id.to_string()).or_insert(0) += 1;
+    }
+
+    fn refusal(&self, tier: &Tier) -> Option<String> {
+        if let Some(cap) = tier.max_spills_per_session {
+            let used = self.spills.get(&tier.id).copied().unwrap_or(0);
+            if used >= cap {
+                return Some(format!(
+                    "{} reached its session spill cap ({used}/{cap}) — use /tier {} to override",
+                    short(&tier.label),
+                    tier.id
+                ));
+            }
+        }
+        if let Some(cap) = tier.max_session_tokens {
+            let used = self.tokens.get(&tier.id).copied().unwrap_or(0);
+            if used >= cap {
+                return Some(format!(
+                    "{} reached its session token budget ({}/{}) — use /tier {} to override",
+                    short(&tier.label),
+                    crate::text::thousands(used),
+                    crate::text::thousands(cap),
+                    tier.id
+                ));
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -388,6 +438,7 @@ pub fn spawn_seeded(
                 session_title: seed.title,
                 session_named: seed.named,
                 last_prompt_tokens: None,
+                budgets: TierBudgets::default(),
             },
             None => Loop {
                 session: Session::with_system_prompt(
@@ -403,6 +454,7 @@ pub fn spawn_seeded(
                 session_title: "untitled".to_string(),
                 session_named: false,
                 last_prompt_tokens: None,
+                budgets: TierBudgets::default(),
             },
         };
 
@@ -460,6 +512,7 @@ fn adopt_session(state: &mut Loop, config: &AgentConfig, file: &SessionFile) {
     state.session_title = file.title.clone();
     state.session_named = file.named;
     state.last_prompt_tokens = None;
+    state.budgets.clear();
 }
 
 fn session_loaded(state: &Loop) -> AgentEvent {
@@ -525,6 +578,7 @@ async fn handle_command(
                 &state.allow,
                 &mut state.log_warned,
                 &mut state.last_prompt_tokens,
+                &mut state.budgets,
                 prompt,
             )
             .await;
@@ -699,6 +753,7 @@ async fn handle_command(
                 &state.allow,
                 &mut state.log_warned,
                 &mut state.last_prompt_tokens,
+                &mut state.budgets,
                 last.prompt,
             )
             .await;
@@ -784,6 +839,7 @@ async fn handle_command(
             state.session.reset();
             state.last = None;
             state.last_prompt_tokens = None;
+            state.budgets.clear();
             state.chain.forget_sessions();
             let _ = events.send(AgentEvent::Notice(
                 "conversation cleared; the tiers are unchanged".to_string(),
@@ -805,6 +861,7 @@ async fn handle_command(
                 state.session_title = "untitled".to_string();
                 state.session_named = false;
                 state.last_prompt_tokens = None;
+                state.budgets.clear();
             }
             let to = state.chain.active().label.clone();
             let _ = events.send(AgentEvent::Switched { to: to.clone() });
@@ -1063,6 +1120,7 @@ async fn run_turn(
     allow: &AllowRules,
     log_warned: &mut bool,
     last_prompt_tokens: &mut Option<u64>,
+    budgets: &mut TierBudgets,
     prompt: String,
 ) {
     session.push(ChatMessage::user(prompt));
@@ -1104,6 +1162,7 @@ async fn run_turn(
             if spent.prompt_tokens > 0 {
                 *last_prompt_tokens = Some(spent.prompt_tokens);
             }
+            budgets.record_usage(&tier_id, spent);
             let _ = events.send(AgentEvent::Spent {
                 tier: label.clone(),
                 usage: spent,
@@ -1187,13 +1246,25 @@ async fn run_turn(
                     ));
                 }
 
+                // If this tier could not be reached at all (e.g. an offline
+                // local server), put it on cooldown so subsequent turns skip
+                // directly to the next tier instead of stalling every turn.
+                if reason.is_unreachable() {
+                    chain.mark_unreachable(chain.active_index());
+                }
+
                 // A consult keeps the driver in charge, so it is tried before
                 // handing the turn over. It is only tried when it can succeed:
                 // the tier has to ask for it, there has to be someone below to
                 // ask, and the cap has to have budget left. Any failure falls
                 // through to escalating, which is the path that always
                 // terminates.
-                if wants_consult && (consulted.len() as u32) < cap && chain.consultant().is_some() {
+                let consultant_blocked = chain.consultant().and_then(|tier| budgets.refusal(tier));
+                if wants_consult
+                    && (consulted.len() as u32) < cap
+                    && chain.consultant().is_some()
+                    && consultant_blocked.is_none()
+                {
                     // The evidence is what the failed attempt added, read before
                     // it is discarded. This is the plan's central point: the
                     // question is built from what spill already holds, and the
@@ -1205,14 +1276,16 @@ async fn run_turn(
                         try_consult(config, chain, &goal, &reason, &evidence, &consulted, events)
                             .await
                     {
-                        let consultant = chain
+                        let (consultant, consultant_id) = chain
                             .consultant()
-                            .map(|tier| tier.label.clone())
+                            .map(|tier| (tier.label.clone(), tier.id.clone()))
                             .unwrap_or_default();
+                        budgets.record_spill(&consultant_id);
 
                         // The consult is another request that was billed, so it
                         // goes through the same accounting as an attempt.
                         if let Some(spent) = answer.usage {
+                            budgets.record_usage(&consultant_id, spent);
                             let _ = events.send(AgentEvent::Spent {
                                 tier: consultant.clone(),
                                 usage: spent,
@@ -1257,6 +1330,25 @@ async fn run_turn(
                     }
                 }
 
+                // Guardrail: refuse automatic escalation when the next tier has
+                // already hit its configured session spill or token cap.
+                if let Some(refusal) = chain.consultant().and_then(|tier| budgets.refusal(tier)) {
+                    session.truncate(checkpoint);
+                    chain.active().provider.forget_session();
+                    let _ = events.send(AgentEvent::Notice(refusal.clone()));
+                    let _ = events.send(AgentEvent::Exhausted { reason: refusal });
+                    record_spill(
+                        config,
+                        log_warned,
+                        events,
+                        &verdict,
+                        turn,
+                        None,
+                        Policy::Ended,
+                    );
+                    return;
+                }
+
                 // Announced before the attempt is discarded, so the interface can
                 // narrate the reason rather than presenting the move as a fait
                 // accompli. The tier below is read without escalating, because
@@ -1277,6 +1369,7 @@ async fn run_turn(
 
                 match chain.escalate() {
                     Some(next) => {
+                        budgets.record_spill(&next.id);
                         overflow_retried = false;
                         *last_prompt_tokens = None;
                         let _ = events.send(AgentEvent::Escalated {
@@ -5514,6 +5607,7 @@ mod tests {
             session_title: "hello".to_string(),
             session_named: false,
             last_prompt_tokens: None,
+            budgets: TierBudgets::default(),
         };
 
         let agent_config = AgentConfig {
@@ -6779,6 +6873,153 @@ mod tests {
                 AgentEvent::Notice(msg) if msg.contains("context limit hit")
             )),
             "expected a recovery notice: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn frontier_spill_cap_blocks_excess_automatic_escalations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        struct AlwaysFails;
+        #[async_trait]
+        impl Provider for AlwaysFails {
+            fn describe(&self) -> String {
+                "failing-cheap".to_string()
+            }
+            async fn stream(
+                &self,
+                _request: ChatRequest,
+                _events: UnboundedSender<StreamEvent>,
+            ) -> Result<TurnSummary, ProviderError> {
+                Err(ProviderError::Rejected {
+                    target: "cheap".to_string(),
+                    detail: "HTTP 500: internal error".to_string(),
+                })
+            }
+        }
+
+        let frontier = ScriptedProvider::new(vec![
+            answer("first frontier answer"),
+            answer("should be blocked by spill cap"),
+        ]);
+
+        let mut cheap_tier = Tier::with_id(
+            "local",
+            "Local",
+            "local-model",
+            Arc::new(AlwaysFails),
+            Limits::default(),
+        );
+        cheap_tier.on_stuck = OnStuck::Escalate;
+
+        let mut frontier_tier =
+            Tier::with_id("grok", "Grok", "grok-4.6", frontier, Limits::default());
+        frontier_tier.max_spills_per_session = Some(1);
+
+        // Non-sticky so turn 2 returns to local and tries to spill again.
+        let chain = FallbackChain::new(vec![cheap_tier, frontier_tier], false).expect("chain");
+
+        let (tx, mut rx) = spawn(
+            config(dir.path(), DEFAULT_MAX_STEPS),
+            chain,
+            Arc::new(Registry::with_default_tools()),
+            Arc::new(AlwaysApprove::default()),
+        );
+
+        // Turn 1: allowed to spill once.
+        tx.send(Command::Prompt("turn 1".to_string()))
+            .expect("send");
+        let events1 = drain_from(&mut rx).await;
+        assert!(
+            events1
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Escalated { .. })),
+            "first spill should succeed: {events1:?}"
+        );
+
+        // Turn 2: cap reached, automatic escalation refused.
+        tx.send(Command::Prompt("turn 2".to_string()))
+            .expect("send");
+        let events2 = drain_from(&mut rx).await;
+        assert!(
+            !events2
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Escalated { .. })),
+            "second spill must be blocked by max_spills_per_session: {events2:?}"
+        );
+        assert!(
+            events2.iter().any(|e| matches!(
+                e,
+                AgentEvent::Exhausted { reason } if reason.contains("session spill cap (1/1)")
+            )),
+            "expected spill cap exhaustion notice: {events2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreachable_tier_cooldown_skips_offline_local_tier_on_next_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct OfflineLocal(Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait]
+        impl Provider for OfflineLocal {
+            fn describe(&self) -> String {
+                "offline-local".to_string()
+            }
+            async fn stream(
+                &self,
+                _request: ChatRequest,
+                _events: UnboundedSender<StreamEvent>,
+            ) -> Result<TurnSummary, ProviderError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(ProviderError::Unreachable {
+                    target: "http://localhost:1234/v1/chat/completions".to_string(),
+                    detail: "could not connect".to_string(),
+                })
+            }
+        }
+
+        let deepseek =
+            ScriptedProvider::new(vec![answer("from deepseek 1"), answer("from deepseek 2")]);
+        let mut local_tier = Tier::with_id(
+            "local",
+            "Local",
+            "local-model",
+            Arc::new(OfflineLocal(Arc::clone(&calls))),
+            Limits::default(),
+        );
+        local_tier.on_stuck = OnStuck::Escalate;
+        let deepseek_tier = Tier::with_id(
+            "deepseek",
+            "DeepSeek",
+            "deepseek-chat",
+            deepseek,
+            Limits::default(),
+        );
+
+        let chain = FallbackChain::new(vec![local_tier, deepseek_tier], false).expect("chain");
+
+        let (tx, mut rx) = spawn(
+            config(dir.path(), DEFAULT_MAX_STEPS),
+            chain,
+            Arc::new(Registry::with_default_tools()),
+            Arc::new(AlwaysApprove::default()),
+        );
+
+        tx.send(Command::Prompt("turn 1".to_string()))
+            .expect("send");
+        let _ = drain_from(&mut rx).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Turn 2: local is on cooldown, so DeepSeek answers directly without hitting local again.
+        tx.send(Command::Prompt("turn 2".to_string()))
+            .expect("send");
+        let _ = drain_from(&mut rx).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "offline local tier should be skipped while on unreachable cooldown"
         );
     }
 }

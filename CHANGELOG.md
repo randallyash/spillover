@@ -18,9 +18,23 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rejects a request for exceeding its context window, spill compresses history
   and retries on that same tier before consulting or spilling to a frontier
   model.
+- **Native `deepseek` API preset.** `preset = "deepseek"` targets
+  `https://api.deepseek.com/v1` with `$DEEPSEEK_API_KEY`, making
+  `local → deepseek → frontier` chains one block of config.
+- **Unreachable-tier cooldown.** When a tier fails to connect (e.g. an offline
+  local server), spill skips it for `unreachable_cooldown_secs` (default 180s)
+  before retrying automatically on a new turn, while still returning to tier 1
+  after ordinary stalls.
+- **Live context fill, cache hit rate, and frontier guardrails.** The sidebar
+  now shows active context window fill (`window`) and prompt cache hit `%`.
+  Tiers accept optional `max_spills_per_session` and `max_session_tokens` caps
+  to prevent runaway automatic frontier spend.
 
 ### Changed
 
+- **Default `sticky_fallback` is now `false`.** New turns return to the cheap
+  first tier automatically instead of staying on the frontier tier after a
+  single stall (pair with `unreachable_cooldown_secs` for offline local boxes).
 - **The AUR recipe names 0.4.0, with that release's checksums.** Same two-step
   as before: the version pin and the sums cannot land in one commit.
 - **Token-conscious tool output caps with head+tail truncation.** Default tool

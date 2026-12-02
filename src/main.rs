@@ -305,6 +305,7 @@ async fn run(mut config: Config) -> io::Result<()> {
                 &channels.tier_labels,
                 channels.warning,
             );
+            app.tier_context_windows = channels.tier_context_windows;
             restored_tier = channels.active_index;
             agent_events = Some(channels.events);
             approvals = Some(channels.approvals);
@@ -407,6 +408,7 @@ struct AgentChannels {
     /// The chain, in order, under the labels the agent reports tiers by, so the
     /// header rail can tell which one is answering.
     tier_labels: Vec<String>,
+    tier_context_windows: Vec<usize>,
     /// Which tier a resumed session left answering.
     active_index: usize,
     /// Anything the user should know about tiers that were left out.
@@ -460,6 +462,11 @@ async fn start_agent(config: &Config, resume: Option<&SessionFile>) -> AgentStar
         chain.restore_state(&saved.chain_state());
     }
     let tier_labels = chain.labels();
+    let tier_context_windows: Vec<usize> = chain
+        .tiers()
+        .iter()
+        .map(|tier| tier.context_window)
+        .collect();
     let active_index = chain.active_index();
 
     let seed = resume.map(|saved| Seed {
@@ -510,6 +517,7 @@ async fn start_agent(config: &Config, resume: Option<&SessionFile>) -> AgentStar
         approvals: approval_rx,
         cancel: canceller,
         tier_labels,
+        tier_context_windows,
         // Which tier a resumed session left answering, as a position in the
         // chain the interface is mirroring.
         active_index,

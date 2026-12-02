@@ -39,6 +39,10 @@ pub const DEFAULT_TOOL_OUTPUT_CHARS: usize = 16_000;
 /// Floor for `tool_output_chars` so tool results stay readable.
 pub const MIN_TOOL_OUTPUT_CHARS: usize = 1_000;
 
+/// Default seconds to skip an unreachable tier (e.g. an offline local server)
+/// before trying it again automatically on a new turn. `0` disables cooldown.
+pub const DEFAULT_UNREACHABLE_COOLDOWN_SECS: u64 = 180;
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("could not determine a configuration directory for your platform")]
@@ -165,8 +169,12 @@ impl Origin {
 pub struct General {
     #[serde(default = "default_workspace")]
     pub workspace: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub sticky_fallback: bool,
+    /// Seconds to skip a tier that failed to connect (unreachable) before
+    /// retrying it automatically on a new turn. `0` disables cooldown.
+    #[serde(default = "default_unreachable_cooldown_secs")]
+    pub unreachable_cooldown_secs: u64,
     /// Shell commands that may run without being asked about.
     #[serde(default = "default_allow_shell")]
     pub allow_shell: Vec<String>,
@@ -194,7 +202,8 @@ impl Default for General {
     fn default() -> Self {
         Self {
             workspace: default_workspace(),
-            sticky_fallback: true,
+            sticky_fallback: false,
+            unreachable_cooldown_secs: default_unreachable_cooldown_secs(),
             allow_shell: default_allow_shell(),
             max_steps: default_max_steps(),
             shell_timeout_secs: default_shell_timeout_secs(),
@@ -327,6 +336,14 @@ pub struct Tier {
     /// on this tier.
     #[serde(default)]
     pub context_window: Option<usize>,
+    /// Maximum automatic consults/escalations to this tier in one session.
+    /// Useful as a guardrail on expensive frontier tiers.
+    #[serde(default)]
+    pub max_spills_per_session: Option<u32>,
+    /// Maximum total tokens (prompt + completion) this tier may spend in one
+    /// session before automatic consults/escalations to it are refused.
+    #[serde(default)]
+    pub max_session_tokens: Option<u64>,
     #[serde(default)]
     pub limits: LimitOverrides,
 }
@@ -565,6 +582,10 @@ fn default_auto_compact_at() -> f32 {
 
 fn default_tool_output_chars() -> usize {
     DEFAULT_TOOL_OUTPUT_CHARS
+}
+
+fn default_unreachable_cooldown_secs() -> u64 {
+    DEFAULT_UNREACHABLE_COOLDOWN_SECS
 }
 
 /// A TOML array holding the rules.
@@ -925,7 +946,7 @@ mod tests {
         let config = parse("").expect("empty config should parse");
         assert_eq!(config.schema, 1);
         assert!(config.tiers.is_empty());
-        assert!(config.general.sticky_fallback);
+        assert!(!config.general.sticky_fallback);
         assert_eq!(config.general.workspace, "~");
         assert_eq!(config.general.max_steps, DEFAULT_MAX_STEPS);
         assert_eq!(

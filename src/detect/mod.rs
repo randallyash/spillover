@@ -175,6 +175,13 @@ impl StuckReason {
     pub fn is_context_overflow(&self) -> bool {
         matches!(self, Self::Failed { detail } if crate::provider::is_context_overflow_message(detail))
     }
+
+    /// Whether this failure means the tier could not be reached at all (e.g. an
+    /// offline local server), so it should be placed on cooldown rather than
+    /// retried on every turn.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, Self::Failed { detail } if crate::provider::is_unreachable_message(detail))
+    }
 }
 
 impl fmt::Display for StuckReason {

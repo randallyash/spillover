@@ -41,6 +41,15 @@ into the expensive one. spill treats that as the product:
 - **Token-conscious tool output.** Large reads and shell runs are capped at 16k
   characters (configurable) using head+tail truncation so compiler errors and
   test summaries at the bottom survive without burning 10k tokens per call.
+- **Per-turn return with unreachable cooldown.** By default (`sticky_fallback = false`),
+  each new message returns to your cheap tier so one hard turn never locks the
+  rest of the session onto a frontier model. If a local server is offline, spill
+  puts it on a short cooldown (default 3 minutes) so subsequent turns skip
+  straight to DeepSeek instead of stalling.
+- **Frontier guardrails & live token visibility.** Set optional
+  `max_spills_per_session` or `max_session_tokens` on your frontier tier so a
+  runaway loop can never silently drain credits. The sidebar shows live context
+  window fill and prompt cache hit rate.
 - **A stall you can argue with.** `/why` prints every counter, including the ones
   that did not fire. Every spill is also a JSONL line you can `jq`.
 - **Plan mode cannot write.** `Shift+Tab` withholds the write tools. A hallucinated
@@ -91,7 +100,7 @@ schema = 1
 
 [general]
 workspace = "~"
-sticky_fallback = true
+sticky_fallback = false
 
 [[tier]]
 id = "deepseek"
@@ -111,8 +120,9 @@ Copy that to `~/.config/spill/config.toml`, or run `spill setup`. Full comments
 live in [`config.example.toml`](config.example.toml). `spill doctor` is the
 one-page "does this machine work?" report.
 
-Need a local model instead of Command Code? `preset = "lmstudio"` (or
-`base_url = "http://192.168.1.50:1234/v1"`) as tier 1, Grok still as tier 2.
+Need a 3-tier `local → deepseek → frontier` chain? Put `preset = "lmstudio"` (or
+`base_url = "http://192.168.1.50:1234/v1"`) first, `preset = "deepseek"` (uses
+`$DEEPSEEK_API_KEY`) second, and Grok/Claude last with `max_spills_per_session`.
 
 ## A spill
 

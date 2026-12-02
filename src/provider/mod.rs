@@ -138,6 +138,24 @@ pub fn is_context_overflow_message(detail: &str) -> bool {
     .any(|needle| text.contains(needle))
 }
 
+/// Shared classifier for transport/connection failures indicating a tier is
+/// currently unreachable (e.g. an offline local server) rather than stuck on
+/// the prompt.
+pub fn is_unreachable_message(detail: &str) -> bool {
+    let text = detail.to_ascii_lowercase();
+    [
+        "could not reach",
+        "could not connect",
+        "connection refused",
+        "failed to lookup",
+        "dns error",
+        "no route to host",
+        "network is unreachable",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 /// A short, human reason for a failed request, without repeating the target.
 pub fn transport_reason(error: &reqwest::Error) -> String {
     if error.is_connect() {

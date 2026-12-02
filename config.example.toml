@@ -27,10 +27,14 @@ workspace = "~"
 # longer timeout_secs of its own, up to 1800.
 # shell_timeout_secs = 300
 
-# Once a turn has spilled to a lower tier, stay there for the rest of the
-# session. Flip it off if you would rather every message started on DeepSeek
-# again and only paid for Grok on the messages that needed it.
-sticky_fallback = true
+# Once a turn has spilled to a lower tier, return to tier 1 on the next message
+# so one hard turn never locks the rest of the session onto a frontier model.
+# Flip to true if you prefer staying on the lower tier until `/deescalate`.
+sticky_fallback = false
+
+# If a tier fails to connect at all (for example, an offline local server), skip
+# it for this many seconds before retrying it automatically on a new turn.
+# unreachable_cooldown_secs = 180
 
 # Automatically compress older turns and bulky tool outputs as the session
 # approaches the active tier's context window. Triggering at a high-water mark
@@ -122,6 +126,10 @@ kind = "cli"
 name = "Grok 4.6"
 preset = "grok"
 model = "grok-4.6"
+# Optional session guardrails so a runaway loop cannot silently drain frontier
+# credits. `/tier grok` still lets you override by hand.
+# max_spills_per_session = 5
+# max_session_tokens = 200000
 
 # No on_stuck here: it takes the default like any tier that says nothing, and it
 # is the last tier, so there is nobody below it to consult anyway — a stall ends
@@ -143,6 +151,16 @@ model = "grok-4.6"
 # preset = "lmstudio"
 # model = ""
 # context_window = 32768
+
+# Direct DeepSeek API tier (OpenAI-compatible, supports prefix caching) for a
+# 3-tier `local -> deepseek -> frontier` chain:
+#
+# [[tier]]
+# id = "deepseek-api"
+# kind = "openai"
+# preset = "deepseek"
+# model = "deepseek-chat"
+# on_stuck = "consult"
 
 # `approve_all` is off unless you set it. Turning it on lets that tier's CLI run
 # without its own permission prompts, so it can change files unattended. spill

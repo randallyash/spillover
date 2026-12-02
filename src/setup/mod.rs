@@ -667,7 +667,7 @@ impl Wizard {
              schema = 1\n\n\
              [general]\n\
              workspace = \"~\"\n\
-             sticky_fallback = true\n",
+             sticky_fallback = false\n",
         );
 
         for tier in self.tiers() {
@@ -778,6 +778,8 @@ fn make_tier(
         on_stuck: OnStuck::default(),
         consults_per_turn: crate::config::DEFAULT_CONSULTS_PER_TURN,
         context_window: None,
+        max_spills_per_session: None,
+        max_session_tokens: None,
         // No overrides: the tier's class decides the timeouts, so a local server
         // found running gets the patience a local server needs without the wizard
         // knowing anything about it.
@@ -1763,7 +1765,7 @@ mod tests {
 
         assert!(text.contains("spill presets"), "{text}");
         assert!(text.contains("tried in order"), "{text}");
-        assert!(text.contains("sticky_fallback = true"), "{text}");
+        assert!(text.contains("sticky_fallback = false"), "{text}");
     }
 
     #[test]

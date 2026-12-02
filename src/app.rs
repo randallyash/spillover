@@ -189,12 +189,17 @@ pub struct App {
     pub active_tier: usize,
     /// Which tiers were spilled past, aligned with `tier_labels`.
     pub tier_failed: Vec<bool>,
+    /// Context window in tokens for each tier, aligned with `tier_labels`.
+    pub tier_context_windows: Vec<usize>,
     /// Token totals for the session, summed across every tier and turn. This is
     /// what a fallback actually costs, which is otherwise invisible.
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// Prompt tokens reported on the most recent request, used to display live
+    /// context window fill in the sidebar.
+    pub last_prompt_tokens: u64,
     /// Input tokens for each completed turn, oldest first, capped. The session
     /// panel draws these as a sparkline, which is the only place the shape of a
     /// session's cost is visible rather than just its total.
@@ -248,10 +253,12 @@ impl App {
             tier_labels: Vec::new(),
             active_tier: 0,
             tier_failed: Vec::new(),
+            tier_context_windows: Vec::new(),
             tokens_in: 0,
             tokens_out: 0,
             cache_read: 0,
             cache_write: 0,
+            last_prompt_tokens: 0,
             usage_history: Vec::new(),
             turn_usage: None,
             turns: 0,
@@ -337,6 +344,9 @@ impl App {
         self.tokens_out = self.tokens_out.saturating_add(usage.completion_tokens);
         self.cache_read = self.cache_read.saturating_add(usage.cache_read_tokens);
         self.cache_write = self.cache_write.saturating_add(usage.cache_write_tokens);
+        if usage.prompt_tokens > 0 {
+            self.last_prompt_tokens = usage.prompt_tokens;
+        }
 
         // The per-turn history is deliberately *not* recorded here. This is
         // called once per attempt, and a turn can make several — one per tier it
@@ -424,6 +434,14 @@ impl App {
     /// The tier now answering, by name, if the agent is attached.
     pub fn active_tier_name(&self) -> Option<&str> {
         self.tier_labels.get(self.active_tier).map(String::as_str)
+    }
+
+    /// Context window in tokens for the active tier, if known and non-zero.
+    pub fn active_context_window(&self) -> Option<usize> {
+        self.tier_context_windows
+            .get(self.active_tier)
+            .copied()
+            .filter(|&w| w > 0)
     }
 
     /// The message currently being streamed into, if any. The transcript puts
@@ -1019,6 +1037,7 @@ impl App {
         self.tokens_out = 0;
         self.cache_read = 0;
         self.cache_write = 0;
+        self.last_prompt_tokens = 0;
         self.turn_usage = None;
         self.tool_ran_this_turn = false;
         self.stream_chars = 0;
@@ -2789,7 +2808,10 @@ mod tests {
     #[test]
     fn sticky_records_its_own_state_and_refuses_nonsense() {
         let (mut app, _commands) = attached_app();
-        assert!(app.sticky, "sticky is the default");
+        assert!(!app.sticky, "per-turn return is the default");
+
+        type_and_send(&mut app, "/sticky on");
+        assert!(app.sticky);
 
         type_and_send(&mut app, "/sticky off");
         assert!(!app.sticky);
@@ -3232,12 +3254,12 @@ mod tests {
     #[test]
     fn sticky_with_no_agent_reports_the_policy_that_is_actually_in_effect() {
         let mut app = new_app();
-        assert!(app.sticky, "sticky is the default");
+        assert!(!app.sticky, "per-turn return is the default");
 
-        type_and_send(&mut app, "/sticky off");
+        type_and_send(&mut app, "/sticky on");
 
         assert!(
-            app.sticky,
+            !app.sticky,
             "the chain was never told, so the panel must not claim otherwise"
         );
         assert!(

@@ -69,6 +69,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 
     lines.push(Line::raw(""));
     lines.push(Line::styled("context", theme.section));
+    if let Some(window_lines) = context_window_row(app, theme, value_width) {
+        lines.extend(window_lines);
+    }
     lines.extend(pair(
         "workspace",
         &tilde(&app.config.general.workspace_path().display().to_string()),
@@ -297,21 +300,52 @@ fn tokens(app: &App) -> String {
     )
 }
 
-/// Cache reads, shown only once a tier has reported one: a provider without a
-/// cache should not be given a line of zeros to explain away.
+/// Cache reads (with hit rate once input tokens are known), shown only once a
+/// tier has reported one: a provider without a cache should not be given a line
+/// of zeros to explain away.
 fn cached(app: &App) -> String {
     if app.cache_read == 0 && app.cache_write == 0 {
         return "none reported".to_string();
     }
+    let hit_suffix = if app.cache_read > 0 && app.tokens_in > 0 {
+        let pct = ((app.cache_read.saturating_mul(100)) / app.tokens_in).min(100);
+        format!(" ({pct}%)")
+    } else {
+        String::new()
+    };
     if app.cache_write > 0 {
         format!(
-            "{} read · {} written",
+            "{} read{hit_suffix} · {} written",
             text::thousands(app.cache_read),
             text::thousands(app.cache_write)
         )
     } else {
-        text::thousands(app.cache_read)
+        format!("{}{hit_suffix}", text::thousands(app.cache_read))
     }
+}
+
+/// Live context-window fill for the active tier, highlighted when approaching
+/// the auto-compression threshold.
+fn context_window_row(app: &App, theme: &Theme, width: usize) -> Option<Vec<Line<'static>>> {
+    let window = app.active_context_window()?;
+    let used = app.last_prompt_tokens as usize;
+    let pct = (used.saturating_mul(100) / window).min(999);
+    let value = if used == 0 {
+        format!("0 / {}", text::thousands(window as u64))
+    } else {
+        format!(
+            "{} / {} ({pct}%)",
+            text::thousands(used as u64),
+            text::thousands(window as u64)
+        )
+    };
+    let warn_at = (app.config.general.auto_compact_at * 100.0).round() as usize;
+    let style = if pct >= warn_at {
+        theme.warn
+    } else {
+        Style::default()
+    };
+    Some(pair_styled("window", &value, style, theme, width))
 }
 
 /// Replace a home-directory prefix with `~`, the way a shell would show it.
@@ -497,7 +531,7 @@ mod tests {
         });
 
         assert_eq!(tokens(&app), "15,360 in · 2 out");
-        assert_eq!(cached(&app), "7,424");
+        assert_eq!(cached(&app), "7,424 (48%)");
     }
 
     #[test]
@@ -509,7 +543,7 @@ mod tests {
             cache_read_tokens: 50,
             cache_write_tokens: 25,
         });
-        assert_eq!(cached(&app), "50 read · 25 written");
+        assert_eq!(cached(&app), "50 read (50%) · 25 written");
     }
 
     #[test]
@@ -534,7 +568,7 @@ mod tests {
     #[test]
     fn the_fallback_policy_is_stated_in_words() {
         let app = app_with(&["Local"]);
-        assert_eq!(fallback(&app), "sticky", "sticky is the default");
+        assert_eq!(fallback(&app), "per turn", "per-turn return is the default");
     }
 
     #[test]

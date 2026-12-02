@@ -39,6 +39,12 @@ base_url = "http://localhost:8000/v1"
 # name the environment variable that holds the key.
 
 [[online]]
+id = "deepseek"
+name = "DeepSeek"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+
+[[online]]
 id = "openrouter"
 name = "OpenRouter"
 base_url = "https://openrouter.ai/api/v1"

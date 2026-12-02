@@ -1,6 +1,7 @@
 //! The ordered tiers, and moving down them when one stops working.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::config::{Limits, OnStuck};
 use crate::provider::Provider;
@@ -23,6 +24,12 @@ pub struct Tier {
     /// Context window in tokens, used for proactive auto-compression.
     /// `0` disables proactive compression on this tier.
     pub context_window: usize,
+    /// Optional guardrail: maximum automatic spills/consults to this tier per
+    /// session.
+    pub max_spills_per_session: Option<u32>,
+    /// Optional guardrail: maximum total tokens (prompt + completion) this tier
+    /// may spend per session before automatic spills/consults are refused.
+    pub max_session_tokens: Option<u64>,
 }
 
 impl Tier {
@@ -44,6 +51,8 @@ impl Tier {
             on_stuck: OnStuck::default(),
             consults_per_turn: crate::config::DEFAULT_CONSULTS_PER_TURN,
             context_window: crate::config::DEFAULT_HOSTED_CONTEXT_WINDOW,
+            max_spills_per_session: None,
+            max_session_tokens: None,
         }
     }
 
@@ -96,6 +105,11 @@ pub struct FallbackChain {
     on_stuck: Option<OnStuck>,
     /// Whether the next stall should consult whatever the policy says.
     consult_next: bool,
+    /// How long an unreachable tier is skipped before being retried on a new
+    /// turn.
+    unreachable_cooldown: Duration,
+    /// Per-tier cooldown deadline set when a tier fails to connect.
+    cooldowns: Vec<Option<Instant>>,
 }
 
 impl FallbackChain {
@@ -105,6 +119,7 @@ impl FallbackChain {
         if tiers.is_empty() {
             return None;
         }
+        let count = tiers.len();
         Some(Self {
             tiers,
             active: 0,
@@ -112,7 +127,28 @@ impl FallbackChain {
             pinned: None,
             on_stuck: None,
             consult_next: false,
+            unreachable_cooldown: Duration::from_secs(
+                crate::config::DEFAULT_UNREACHABLE_COOLDOWN_SECS,
+            ),
+            cooldowns: vec![None; count],
         })
+    }
+
+    /// Configure how long an unreachable tier is skipped before being retried
+    /// automatically. `Duration::ZERO` disables cooldowns.
+    pub fn set_unreachable_cooldown(&mut self, duration: Duration) {
+        self.unreachable_cooldown = duration;
+    }
+
+    /// Record that `index` could not be reached, so `begin_turn` skips it until
+    /// the cooldown expires (unless pinned or explicitly returned to the top).
+    pub fn mark_unreachable(&mut self, index: usize) {
+        if self.unreachable_cooldown.is_zero() {
+            return;
+        }
+        if let Some(slot) = self.cooldowns.get_mut(index) {
+            *slot = Some(Instant::now() + self.unreachable_cooldown);
+        }
     }
 
     pub fn active(&self) -> &Tier {
@@ -250,6 +286,7 @@ impl FallbackChain {
     /// model". Sticky still applies to the *next* automatic spill.
     pub fn return_to_top(&mut self) {
         self.unpin();
+        self.cooldowns.fill(None);
         self.active = 0;
     }
 
@@ -288,7 +325,18 @@ impl FallbackChain {
         match self.pinned {
             Some(index) => self.active = index,
             None if self.sticky => {}
-            None => self.active = 0,
+            None => {
+                // Return to the highest-priority tier that isn't currently on
+                // unreachable cooldown. If every tier is on cooldown, start at
+                // 0 so the user still gets a clear error.
+                let now = Instant::now();
+                let next = self
+                    .cooldowns
+                    .iter()
+                    .position(|deadline| deadline.is_none_or(|until| now >= until))
+                    .unwrap_or(0);
+                self.active = next;
+            }
         }
     }
 
