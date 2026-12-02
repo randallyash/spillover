@@ -9,7 +9,7 @@ use crate::agent::tools::{
     Args, Risk, Tool, ToolOutcome, cap, glob_dir, is_inside, object_schema, resolve, should_skip,
 };
 
-const MAX_MATCHES: usize = 500;
+const MAX_MATCHES: usize = 200;
 
 pub struct Glob;
 

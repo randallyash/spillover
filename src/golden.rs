@@ -309,6 +309,9 @@ async fn run_turn(workspace: &std::path::Path, chain: FallbackChain) -> Vec<Agen
             // write to. The tests that are about either set what they need.
             allow_shell: Vec::new(),
             origin: Origin::default(),
+            auto_compact: true,
+            auto_compact_at: crate::config::DEFAULT_AUTO_COMPACT_AT,
+            tool_output_chars: crate::config::DEFAULT_TOOL_OUTPUT_CHARS,
         },
         chain,
         Arc::new(Registry::with_default_tools()),
@@ -1006,6 +1009,9 @@ async fn a_write_made_through_the_loop_can_be_put_back() {
             // write to. The tests that are about either set what they need.
             allow_shell: Vec::new(),
             origin: Origin::default(),
+            auto_compact: true,
+            auto_compact_at: crate::config::DEFAULT_AUTO_COMPACT_AT,
+            tool_output_chars: crate::config::DEFAULT_TOOL_OUTPUT_CHARS,
         },
         chain,
         Arc::new(Registry::with_default_tools()),

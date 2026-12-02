@@ -32,6 +32,15 @@ into the expensive one. spill treats that as the product:
 - **Consult, don't hand over.** Default: keep DeepSeek driving, spend Grok on one
   narrow question. Escalating (Grok takes the session) is opt-in, because it is
   the expensive mistake.
+- **Sessions auto-compress before they overflow.** As a session approaches the
+  active tier's context window (default 75%), spill first elides bulky tool
+  outputs from older turns, then folds earlier turns into a cumulative ledger —
+  in chunks, so DeepSeek and local KV prompt caches stay warm. If a local model
+  still hits its context limit, spill compresses and retries on the *same* cheap
+  tier instead of spilling to a frontier model.
+- **Token-conscious tool output.** Large reads and shell runs are capped at 16k
+  characters (configurable) using head+tail truncation so compiler errors and
+  test summaries at the bottom survive without burning 10k tokens per call.
 - **A stall you can argue with.** `/why` prints every counter, including the ones
   that did not fire. Every spill is also a JSONL line you can `jq`.
 - **Plan mode cannot write.** `Shift+Tab` withholds the write tools. A hallucinated
@@ -137,7 +146,7 @@ Type `/` for the menu. The ones a single-model agent cannot offer:
 | `/new` `Ctrl-N` | New session: empty transcript, first tier |
 | `/sessions` `Ctrl-P` | Named history for this workspace; enter to open, `n` new, `d` delete, `r` rename |
 | `/session rename <name>` | Name the current session |
-| `/allow` `/cost` `/compact` | Skip a prompt, see spend, fold old turns into a ledger |
+| `/allow` `/cost` `/context` `/compact` | Skip a prompt, see spend, check context budget, or force compression |
 
 Writes always ask (`y` / `n`). Read-only shell (`ls`, `git status`, …) does not.
 File tools cannot leave the workspace.

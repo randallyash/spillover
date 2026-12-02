@@ -32,6 +32,17 @@ workspace = "~"
 # again and only paid for Grok on the messages that needed it.
 sticky_fallback = true
 
+# Automatically compress older turns and bulky tool outputs as the session
+# approaches the active tier's context window. Triggering at a high-water mark
+# (75%) compresses in chunks rather than every turn, keeping DeepSeek and local
+# KV prompt caches warm.
+# auto_compact = true
+# auto_compact_at = 0.75
+
+# Maximum characters kept from any single tool output (head + tail truncation,
+# so compiler errors and test summaries at the bottom survive).
+# tool_output_chars = 16000
+
 # Shell commands that run without being asked about.
 #
 # Left out, you get the read-only set — ls, cat, head, tail, wc, stat, file, du,
@@ -122,13 +133,16 @@ model = "grok-4.6"
 # ---------------------------------------------------------------------------
 
 # A local server instead of Command Code, tried first. Empty model means
-# whatever the server has loaded:
+# whatever the server has loaded. Set context_window (in tokens) if your local
+# model is smaller or larger than the 32k default so auto-compression fires at
+# the right time:
 #
 # [[tier]]
 # id = "local"
 # kind = "openai"
 # preset = "lmstudio"
 # model = ""
+# context_window = 32768
 
 # `approve_all` is off unless you set it. Turning it on lets that tier's CLI run
 # without its own permission prompts, so it can change files unattended. spill

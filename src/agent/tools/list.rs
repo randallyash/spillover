@@ -9,7 +9,7 @@ use crate::agent::tools::{Args, Risk, Tool, ToolOutcome, cap, object_schema, res
 
 /// Directories are shown first, so this is also a cap on how far down the
 /// listing gets before it stops being useful.
-const MAX_ENTRIES: usize = 500;
+const MAX_ENTRIES: usize = 200;
 
 pub struct ListDir;
 

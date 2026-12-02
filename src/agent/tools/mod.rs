@@ -24,7 +24,7 @@ use crate::session::ToolSpec;
 
 /// Upper bound on what a single tool may hand back to the model, so one huge
 /// file or command output cannot blow out the context window.
-pub const MAX_OUTPUT_CHARS: usize = 40_000;
+pub const MAX_OUTPUT_CHARS: usize = crate::config::DEFAULT_TOOL_OUTPUT_CHARS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Risk {
@@ -364,13 +364,72 @@ fn home() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
-/// Trim a tool's output to something the model can actually use.
+/// Trim a tool's output to something the model can actually use, keeping both
+/// the start and the end so compiler errors and test summaries at the bottom
+/// survive truncation.
 pub fn cap(text: String) -> String {
-    if text.chars().count() <= MAX_OUTPUT_CHARS {
+    cap_to(text, MAX_OUTPUT_CHARS)
+}
+
+/// Like [`cap`], with an explicit character ceiling.
+pub fn cap_to(text: String, limit: usize) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= limit {
         return text;
     }
-    let head: String = text.chars().take(MAX_OUTPUT_CHARS).collect();
-    format!("{head}\n… truncated at {MAX_OUTPUT_CHARS} characters")
+
+    // Reserve room for the middle notice so the returned string stays within
+    // `limit` characters.
+    let notice_budget = 110usize;
+    let body_budget = limit.saturating_sub(notice_budget);
+    if body_budget < 40 {
+        let head: String = text.chars().take(limit).collect();
+        return format!("{head}\n… truncated at {limit} characters");
+    }
+
+    let head_budget = (body_budget * 3) / 5;
+    let tail_budget = body_budget - head_budget;
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut head_end = head_budget.min(chars.len());
+    // Prefer ending the head on a newline boundary if one is nearby.
+    if let Some(nl) = chars[..head_end]
+        .iter()
+        .rposition(|&c| c == '\n')
+        .filter(|&pos| pos >= head_end / 2)
+    {
+        head_end = nl + 1;
+    }
+
+    let mut tail_start = chars.len().saturating_sub(tail_budget).max(head_end);
+    // Prefer starting the tail on a newline boundary if one is nearby.
+    if let Some(nl) = chars[tail_start..]
+        .iter()
+        .position(|&c| c == '\n')
+        .filter(|&offset| offset <= (chars.len() - tail_start) / 2)
+    {
+        tail_start += nl + 1;
+    }
+
+    let omitted_chars = tail_start.saturating_sub(head_end);
+    let omitted_lines = chars[head_end..tail_start]
+        .iter()
+        .filter(|&&c| c == '\n')
+        .count();
+
+    let head: String = chars[..head_end].iter().collect();
+    let tail: String = chars[tail_start..].iter().collect();
+    let head = head.trim_end_matches('\n');
+    let tail = tail.trim_start_matches('\n');
+
+    if omitted_lines > 0 {
+        format!(
+            "{head}\n\n… [truncated {omitted_chars} characters / {omitted_lines} lines from the \
+             middle; use offset/limit or narrow the command] …\n\n{tail}"
+        )
+    } else {
+        format!("{head}\n\n… [truncated {omitted_chars} characters from the middle] …\n\n{tail}")
+    }
 }
 
 pub fn object_schema(properties: Value, required: &[&str]) -> Value {
@@ -669,6 +728,32 @@ mod tests {
     #[test]
     fn small_output_passes_through_untouched() {
         assert_eq!(cap("short".to_string()), "short");
+    }
+
+    #[test]
+    fn head_and_tail_survive_truncation() {
+        let mut lines = Vec::new();
+        lines.push("HEADER: build started".to_string());
+        for i in 0..500 {
+            lines.push(format!(
+                "compiling crate number {i:04} with lots of output padding"
+            ));
+        }
+        lines.push("FOOTER: error[E0308]: mismatched types at src/main.rs:42".to_string());
+        let text = lines.join("\n");
+
+        let capped = cap_to(text, 2_000);
+        assert!(capped.contains("HEADER: build started"), "{capped}");
+        assert!(
+            capped.contains("FOOTER: error[E0308]: mismatched types"),
+            "the tail error must survive truncation: {capped}"
+        );
+        assert!(capped.contains("truncated"), "{capped}");
+        assert!(
+            capped.chars().count() <= 2_100,
+            "capped length was {}",
+            capped.chars().count()
+        );
     }
 
     #[test]

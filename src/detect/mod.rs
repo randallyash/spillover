@@ -169,6 +169,12 @@ impl StuckReason {
             Self::Cancelled => "you cancelled it".to_string(),
         }
     }
+
+    /// Whether this failure is a context-window overflow that can be recovered
+    /// by compressing the session and retrying on the same tier.
+    pub fn is_context_overflow(&self) -> bool {
+        matches!(self, Self::Failed { detail } if crate::provider::is_context_overflow_message(detail))
+    }
 }
 
 impl fmt::Display for StuckReason {

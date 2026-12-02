@@ -20,6 +20,9 @@ pub struct Tier {
     pub on_stuck: OnStuck,
     /// How many times this tier may consult within one turn.
     pub consults_per_turn: u32,
+    /// Context window in tokens, used for proactive auto-compression.
+    /// `0` disables proactive compression on this tier.
+    pub context_window: usize,
 }
 
 impl Tier {
@@ -40,6 +43,7 @@ impl Tier {
             limits,
             on_stuck: OnStuck::default(),
             consults_per_turn: crate::config::DEFAULT_CONSULTS_PER_TURN,
+            context_window: crate::config::DEFAULT_HOSTED_CONTEXT_WINDOW,
         }
     }
 

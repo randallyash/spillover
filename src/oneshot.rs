@@ -127,6 +127,9 @@ pub async fn run(library: &Library, config: &Config, options: &Options) -> Outco
             // into a void here.
             allow_shell: config.general.allow_shell.clone(),
             origin: config.origin.clone(),
+            auto_compact: config.general.auto_compact,
+            auto_compact_at: config.general.auto_compact_at,
+            tool_output_chars: config.general.tool_output_chars,
         },
         chain,
         Arc::new(Registry::with_shell_timeout(

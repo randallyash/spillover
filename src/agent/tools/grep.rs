@@ -11,7 +11,7 @@ use crate::agent::tools::{
     Args, Risk, Tool, ToolOutcome, cap, object_schema, resolve, should_skip,
 };
 
-const MAX_MATCHES: usize = 200;
+const MAX_MATCHES: usize = 100;
 /// Files larger than this are skipped: they are almost always data, not source.
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 

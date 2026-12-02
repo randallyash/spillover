@@ -156,6 +156,101 @@ impl Session {
         }
     }
 
+    /// Total characters across all messages and tool-call arguments.
+    pub fn total_chars(&self) -> usize {
+        self.messages
+            .iter()
+            .map(|m| {
+                m.content.len()
+                    + m.tool_calls
+                        .iter()
+                        .map(|c| c.name.len() + c.arguments.len())
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+
+    /// Rough token estimate (~4 characters per token) used when the provider
+    /// has not yet reported exact `prompt_tokens`.
+    pub fn estimated_tokens(&self) -> usize {
+        self.total_chars() / 4
+    }
+
+    /// Stage-1 compression: replace bulky tool outputs from turns older than
+    /// the last `keep_turns` user turns with a one-line stub, keeping every
+    /// user and assistant message intact and never splitting a tool call from
+    /// its result.
+    pub fn fold_old_tool_results(&mut self, keep_turns: usize) -> ToolFold {
+        let chars_before = self.total_chars();
+
+        let starts: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.role == Role::User)
+            .map(|(index, _)| index)
+            .collect();
+
+        if starts.len() <= keep_turns {
+            return ToolFold {
+                folded_results: 0,
+                chars_before,
+                chars_after: chars_before,
+            };
+        }
+
+        let cut = starts[starts.len() - keep_turns];
+
+        // Index tool call metadata from the older slice so each stub names the
+        // tool and target (path / command / pattern) that produced it.
+        let mut call_labels: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for message in &self.messages[1..cut] {
+            for call in &message.tool_calls {
+                let label = match tool_target_hint(&call.arguments) {
+                    Some(hint) => format!("{}({})", call.name, clip(&hint, 60)),
+                    None => call.name.clone(),
+                };
+                call_labels.insert(call.id.clone(), label);
+            }
+        }
+
+        let mut folded_results = 0usize;
+        for message in &mut self.messages[1..cut] {
+            if message.role != Role::Tool {
+                continue;
+            }
+            if message.content.starts_with(ELIDED_PREFIX) {
+                continue;
+            }
+            let char_count = message.content.chars().count();
+            if char_count < TOOL_FOLD_MIN_CHARS {
+                continue;
+            }
+
+            let line_count = message.content.lines().count().max(1);
+            let label = message
+                .tool_call_id
+                .as_deref()
+                .and_then(|id| call_labels.get(id))
+                .map(String::as_str)
+                .unwrap_or("tool");
+
+            message.content = format!(
+                "{ELIDED_PREFIX}{label} output — {line_count} lines, {char_count} chars; \
+                 re-read if needed]"
+            );
+            folded_results += 1;
+        }
+
+        let chars_after = self.total_chars();
+        ToolFold {
+            folded_results,
+            chars_before,
+            chars_after,
+        }
+    }
+
     /// Replace the older half of the conversation with a short ledger of what
     /// happened in it.
     pub fn compact(&mut self, keep_turns: usize) -> Compaction {
@@ -260,12 +355,56 @@ impl Compaction {
     }
 }
 
+/// What stage-1 tool-result folding did, for telling the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolFold {
+    pub folded_results: usize,
+    pub chars_before: usize,
+    pub chars_after: usize,
+}
+
+impl ToolFold {
+    pub fn happened(&self) -> bool {
+        self.folded_results > 0 && self.chars_after < self.chars_before
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "elided {} older tool output{} (~{} → ~{} tokens)",
+            self.folded_results,
+            if self.folded_results == 1 { "" } else { "s" },
+            self.chars_before / 4,
+            self.chars_after / 4,
+        )
+    }
+}
+
+const LEDGER_HEADER: &str = "Earlier in this session, before the transcript was compacted:\n";
+const LEDGER_OMITTED: &str = "- …earlier turns omitted";
+const ELIDED_PREFIX: &str = "[elided ";
+const TOOL_FOLD_MIN_CHARS: usize = 400;
+
+/// Extract a short human-readable target from a tool call's JSON arguments.
+fn tool_target_hint(arguments: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    for key in ["path", "command", "pattern"] {
+        if let Some(s) = value.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(first_line(trimmed));
+            }
+        }
+    }
+    None
+}
+
 /// A short record of what happened in the messages being dropped.
 fn ledger_for(dropped: &[ChatMessage]) -> String {
     const MAX_LINE: usize = 100;
     const MAX_ENTRIES: usize = 40;
 
     let mut entries: Vec<String> = Vec::new();
+    let mut had_omitted = false;
 
     for message in dropped {
         match message.role {
@@ -290,12 +429,19 @@ fn ledger_for(dropped: &[ChatMessage]) -> String {
                     clip(&first_line(&message.content), MAX_LINE)
                 ));
             }
-            Role::System => {}
-        }
-
-        if entries.len() >= MAX_ENTRIES {
-            entries.push("- …earlier turns omitted".to_string());
-            break;
+            Role::System => {
+                // Carry forward entries from an earlier compaction ledger so
+                // repeated compactions never erase prior session memory.
+                if message.content.starts_with(LEDGER_HEADER) {
+                    for line in message.content.lines() {
+                        if line == LEDGER_OMITTED {
+                            had_omitted = true;
+                        } else if line.starts_with("- ") {
+                            entries.push(line.to_string());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -303,7 +449,18 @@ fn ledger_for(dropped: &[ChatMessage]) -> String {
         return String::new();
     }
 
-    let mut out = String::from("Earlier in this session, before the transcript was compacted:\n");
+    // Keep the most recent entries when the combined history exceeds the cap,
+    // so long sessions retain recent context rather than freezing on turn 1.
+    if entries.len() > MAX_ENTRIES {
+        let drop_count = entries.len() - MAX_ENTRIES;
+        entries.drain(..drop_count);
+        had_omitted = true;
+    }
+    if had_omitted {
+        entries.insert(0, LEDGER_OMITTED.to_string());
+    }
+
+    let mut out = String::from(LEDGER_HEADER);
     out.push_str(&entries.join("\n"));
     out.push_str(
         "\n\nAny tool listed above has already run, and its effect is real. Do not repeat it.",
@@ -745,6 +902,90 @@ mod tests {
         assert!(
             !conversation.iter().any(|m| m.role == Role::System),
             "the prompt is rebuilt on load rather than stored"
+        );
+    }
+
+    #[test]
+    fn folding_old_tool_results_elides_bulky_older_outputs_and_keeps_recent_turns() {
+        let mut session = Session::with_system_prompt("be brief");
+        for turn in 0..4 {
+            session.push(ChatMessage::user(format!("inspect file {turn}")));
+            session.push(ChatMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: format!("call_{turn}"),
+                    name: "read_file".to_string(),
+                    arguments: format!(r#"{{"path":"src/file_{turn}.rs"}}"#),
+                }],
+            ));
+            session.push(ChatMessage::tool_result(
+                format!("call_{turn}"),
+                format!("line of code in file {turn}\n").repeat(40),
+            ));
+            session.push(ChatMessage::assistant(format!("done {turn}"), Vec::new()));
+        }
+
+        let fold = session.fold_old_tool_results(2);
+        assert!(fold.happened(), "{fold:?}");
+        assert_eq!(fold.folded_results, 2);
+        assert!(fold.chars_after < fold.chars_before);
+
+        // Older tool outputs are replaced with informative stubs.
+        let tool_contents: Vec<&str> = session
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert!(
+            tool_contents[0].starts_with("[elided read_file(src/file_0.rs)"),
+            "{}",
+            tool_contents[0]
+        );
+        assert!(
+            tool_contents[1].starts_with("[elided read_file(src/file_1.rs)"),
+            "{}",
+            tool_contents[1]
+        );
+        // Recent turns remain verbatim.
+        assert!(tool_contents[2].contains("line of code in file 2"));
+        assert!(tool_contents[3].contains("line of code in file 3"));
+
+        // Second fold on the same window is a no-op.
+        let second = session.fold_old_tool_results(2);
+        assert!(!second.happened(), "{second:?}");
+    }
+
+    #[test]
+    fn repeated_compaction_carries_forward_the_previous_ledger() {
+        let mut session = conversation(6);
+        let first = session.compact(2);
+        assert!(first.happened(), "{first:?}");
+        assert!(first.ledger.contains("question 0"), "{}", first.ledger);
+
+        // Add more turns and compact a second time.
+        for turn in 6..10 {
+            session.push(ChatMessage::user(format!(
+                "question {turn}: {}",
+                "more detail about this ".repeat(8)
+            )));
+            session.push(ChatMessage::assistant(
+                format!("answer {turn}: {}", "detailed answer ".repeat(10)),
+                Vec::new(),
+            ));
+        }
+
+        let second = session.compact(2);
+        assert!(second.happened(), "{second:?}");
+        assert!(
+            second.ledger.contains("question 0"),
+            "earlier ledger entries must survive a second compaction: {}",
+            second.ledger
+        );
+        assert!(
+            second.ledger.contains("question 7"),
+            "newer dropped turns must also be recorded: {}",
+            second.ledger
         );
     }
 }

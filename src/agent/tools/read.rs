@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::agent::tools::{Args, Risk, Tool, ToolOutcome, cap, object_schema, resolve};
 
 /// Lines returned when the caller does not say.
-const DEFAULT_LIMIT: usize = 2_000;
+const DEFAULT_LIMIT: usize = 500;
 
 pub struct ReadFile;
 

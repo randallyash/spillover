@@ -24,6 +24,21 @@ pub const MAX_SHELL_TIMEOUT_SECS: u64 = 1_800;
 /// How many consults a tier gets per turn unless it says otherwise.
 pub const DEFAULT_CONSULTS_PER_TURN: u32 = 2;
 
+/// Fraction of a tier's context window at which auto-compression triggers.
+pub const DEFAULT_AUTO_COMPACT_AT: f32 = 0.75;
+
+/// Default context window (tokens) assumed for local servers when not set.
+pub const DEFAULT_LOCAL_CONTEXT_WINDOW: usize = 32_768;
+
+/// Default context window (tokens) assumed for hosted tiers when not set.
+pub const DEFAULT_HOSTED_CONTEXT_WINDOW: usize = 65_536;
+
+/// Default maximum characters kept from a single tool's output.
+pub const DEFAULT_TOOL_OUTPUT_CHARS: usize = 16_000;
+
+/// Floor for `tool_output_chars` so tool results stay readable.
+pub const MIN_TOOL_OUTPUT_CHARS: usize = 1_000;
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("could not determine a configuration directory for your platform")]
@@ -162,6 +177,17 @@ pub struct General {
     /// `timeout_secs` of its own.
     #[serde(default = "default_shell_timeout_secs")]
     pub shell_timeout_secs: u64,
+    /// Automatically compress older turns and bulky tool outputs as the
+    /// session approaches the active tier's context window.
+    #[serde(default = "default_true")]
+    pub auto_compact: bool,
+    /// Fraction of the active tier's `context_window` at which auto-compression
+    /// triggers (default 0.75). High-water chunking keeps prompt caches warm.
+    #[serde(default = "default_auto_compact_at")]
+    pub auto_compact_at: f32,
+    /// Maximum characters retained from a single tool call's output (head + tail).
+    #[serde(default = "default_tool_output_chars")]
+    pub tool_output_chars: usize,
 }
 
 impl Default for General {
@@ -172,6 +198,9 @@ impl Default for General {
             allow_shell: default_allow_shell(),
             max_steps: default_max_steps(),
             shell_timeout_secs: default_shell_timeout_secs(),
+            auto_compact: true,
+            auto_compact_at: default_auto_compact_at(),
+            tool_output_chars: default_tool_output_chars(),
         }
     }
 }
@@ -292,6 +321,12 @@ pub struct Tier {
         deserialize_with = "consults_per_turn"
     )]
     pub consults_per_turn: u32,
+    /// Context window in tokens for this tier, used to trigger proactive
+    /// auto-compression before overflowing. Defaults to 32k for local tiers
+    /// and 64k for hosted tiers. Set to 0 to disable proactive compression
+    /// on this tier.
+    #[serde(default)]
+    pub context_window: Option<usize>,
     #[serde(default)]
     pub limits: LimitOverrides,
 }
@@ -375,6 +410,14 @@ impl TierClass {
         match self {
             Self::Local => "local",
             Self::Hosted => "hosted",
+        }
+    }
+
+    /// Default context window in tokens when a tier does not declare one.
+    pub fn default_context_window(self) -> usize {
+        match self {
+            Self::Local => DEFAULT_LOCAL_CONTEXT_WINDOW,
+            Self::Hosted => DEFAULT_HOSTED_CONTEXT_WINDOW,
         }
     }
 }
@@ -514,6 +557,14 @@ fn default_max_steps() -> usize {
 
 fn default_shell_timeout_secs() -> u64 {
     DEFAULT_SHELL_TIMEOUT_SECS
+}
+
+fn default_auto_compact_at() -> f32 {
+    DEFAULT_AUTO_COMPACT_AT
+}
+
+fn default_tool_output_chars() -> usize {
+    DEFAULT_TOOL_OUTPUT_CHARS
 }
 
 /// A TOML array holding the rules.
@@ -731,6 +782,20 @@ impl Config {
             return Err(ConfigError::Invalid(format!(
                 "in [general], shell_timeout_secs is capped at {MAX_SHELL_TIMEOUT_SECS}; a \
                  single call can still name timeout_secs up to that"
+            )));
+        }
+        if !(0.1..=0.95).contains(&self.general.auto_compact_at)
+            || !self.general.auto_compact_at.is_finite()
+        {
+            return Err(ConfigError::Invalid(
+                "in [general], auto_compact_at must be between 0.1 and 0.95 (default 0.75)"
+                    .to_string(),
+            ));
+        }
+        if self.general.tool_output_chars < MIN_TOOL_OUTPUT_CHARS {
+            return Err(ConfigError::Invalid(format!(
+                "in [general], tool_output_chars must be at least {MIN_TOOL_OUTPUT_CHARS} \
+                 (default {DEFAULT_TOOL_OUTPUT_CHARS})"
             )));
         }
 

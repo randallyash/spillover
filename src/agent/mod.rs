@@ -285,6 +285,14 @@ pub struct AgentConfig {
     pub allow_shell: Vec<String>,
     /// Which configuration file is in force, so `/allow save` can write to it.
     pub origin: Origin,
+    /// Automatically compress older turns and bulky tool outputs as the session
+    /// approaches the active tier's context window.
+    pub auto_compact: bool,
+    /// Fraction of the active tier's context window at which auto-compression
+    /// triggers (default 0.75).
+    pub auto_compact_at: f32,
+    /// Maximum characters retained from any single tool's output.
+    pub tool_output_chars: usize,
 }
 
 /// A session to pick up where the last run left off.
@@ -319,6 +327,9 @@ struct Loop {
     session_id: String,
     session_title: String,
     session_named: bool,
+    /// Exact prompt token count reported by the active tier on its most recent
+    /// request, used alongside the char-based estimate for auto-compression.
+    last_prompt_tokens: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -376,6 +387,7 @@ pub fn spawn_seeded(
                 session_id: seed.id,
                 session_title: seed.title,
                 session_named: seed.named,
+                last_prompt_tokens: None,
             },
             None => Loop {
                 session: Session::with_system_prompt(
@@ -390,6 +402,7 @@ pub fn spawn_seeded(
                 session_id: uuid::Uuid::new_v4().to_string(),
                 session_title: "untitled".to_string(),
                 session_named: false,
+                last_prompt_tokens: None,
             },
         };
 
@@ -446,6 +459,7 @@ fn adopt_session(state: &mut Loop, config: &AgentConfig, file: &SessionFile) {
     state.session_id = file.id.clone();
     state.session_title = file.title.clone();
     state.session_named = file.named;
+    state.last_prompt_tokens = None;
 }
 
 fn session_loaded(state: &Loop) -> AgentEvent {
@@ -487,6 +501,13 @@ async fn handle_command(
 ) {
     match command {
         Command::Prompt(prompt) => {
+            maybe_auto_compact(
+                config,
+                &mut state.session,
+                &state.chain,
+                &mut state.last_prompt_tokens,
+                events,
+            );
             let checkpoint = state.session.messages().len();
             state.last = Some(LastTurn {
                 prompt: prompt.clone(),
@@ -503,6 +524,7 @@ async fn handle_command(
                 &mut state.undo,
                 &state.allow,
                 &mut state.log_warned,
+                &mut state.last_prompt_tokens,
                 prompt,
             )
             .await;
@@ -676,6 +698,7 @@ async fn handle_command(
                 &mut state.undo,
                 &state.allow,
                 &mut state.log_warned,
+                &mut state.last_prompt_tokens,
                 last.prompt,
             )
             .await;
@@ -729,23 +752,38 @@ async fn handle_command(
 
         Command::Compact => {
             let report = state.session.compact(KEEP_TURNS);
-            let summary = report.summary();
             if report.happened() {
+                state.last_prompt_tokens = None;
                 // The conversation the CLI tiers were holding no longer exists
                 // in that form, so none of them may resume it.
                 state.chain.forget_sessions();
                 let _ = events.send(AgentEvent::Notice(format!(
-                    "{summary}\nEvery tier's own session was dropped, so the next call re-reads \
-                     the compacted history once and then continues from there."
+                    "{}\nEvery tier's own session was dropped, so the next call re-reads \
+                     the compacted history once and then continues from there.",
+                    report.summary()
                 )));
             } else {
-                let _ = events.send(AgentEvent::Notice(summary));
+                // Even a short session can hold bulky tool outputs; try stage-1
+                // folding before declaring there is nothing to reclaim.
+                let fold = state.session.fold_old_tool_results(1);
+                if fold.happened() {
+                    state.last_prompt_tokens = None;
+                    state.chain.forget_sessions();
+                    let _ = events.send(AgentEvent::Notice(format!(
+                        "{}\nEvery tier's own session was dropped, so the next call re-reads \
+                         the smaller history once and then continues from there.",
+                        fold.summary()
+                    )));
+                } else {
+                    let _ = events.send(AgentEvent::Notice(report.summary()));
+                }
             }
         }
 
         Command::Clear => {
             state.session.reset();
             state.last = None;
+            state.last_prompt_tokens = None;
             state.chain.forget_sessions();
             let _ = events.send(AgentEvent::Notice(
                 "conversation cleared; the tiers are unchanged".to_string(),
@@ -766,6 +804,7 @@ async fn handle_command(
                 state.session_id = uuid::Uuid::new_v4().to_string();
                 state.session_title = "untitled".to_string();
                 state.session_named = false;
+                state.last_prompt_tokens = None;
             }
             let to = state.chain.active().label.clone();
             let _ = events.send(AgentEvent::Switched { to: to.clone() });
@@ -848,8 +887,10 @@ async fn handle_command(
 
         Command::Context => {
             let _ = events.send(AgentEvent::Notice(describe_context(
+                config,
                 &state.session,
                 &state.chain,
+                state.last_prompt_tokens,
             )));
         }
 
@@ -923,9 +964,14 @@ fn describe_chain(chain: &FallbackChain) -> String {
 }
 
 /// What `/context` reports: what actually goes out on each turn.
-fn describe_context(session: &Session, chain: &FallbackChain) -> String {
+fn describe_context(
+    config: &AgentConfig,
+    session: &Session,
+    chain: &FallbackChain,
+    last_prompt_tokens: Option<u64>,
+) -> String {
     let messages = session.messages();
-    let characters: usize = messages.iter().map(|m| m.content.len()).sum();
+    let characters = session.total_chars();
     let tools = messages
         .iter()
         .map(|message| message.tool_calls.len())
@@ -934,7 +980,7 @@ fn describe_context(session: &Session, chain: &FallbackChain) -> String {
 
     // An estimate, and said as one: the real figure depends on the tokenizer,
     // which is the provider's business.
-    let estimate = characters / 4;
+    let estimate = session.estimated_tokens();
 
     let mut out = format!(
         "conversation: {} message{} (~{characters} characters, roughly {estimate} tokens)\n\
@@ -942,6 +988,26 @@ fn describe_context(session: &Session, chain: &FallbackChain) -> String {
         messages.len(),
         if messages.len() == 1 { "" } else { "s" }
     );
+
+    let current = last_prompt_tokens.unwrap_or(estimate as u64) as usize;
+    if let Some(raw_pct) = current
+        .saturating_mul(100)
+        .checked_div(active.context_window)
+    {
+        let pct = raw_pct.min(999);
+        let auto = if config.auto_compact {
+            format!(
+                "auto-compress at {}%",
+                (config.auto_compact_at * 100.0).round() as u32
+            )
+        } else {
+            "auto-compress off".to_string()
+        };
+        out.push_str(&format!(
+            "\ncontext budget: ~{current} / {} tokens ({pct}%, {auto})",
+            active.context_window
+        ));
+    }
 
     // Which tiers actually pay for it, which is not the same for each kind.
     out.push_str(&format!(
@@ -996,6 +1062,7 @@ async fn run_turn(
     undo: &mut UndoStack,
     allow: &AllowRules,
     log_warned: &mut bool,
+    last_prompt_tokens: &mut Option<u64>,
     prompt: String,
 ) {
     session.push(ChatMessage::user(prompt));
@@ -1007,13 +1074,16 @@ async fn run_turn(
         .filter(|message| message.role == crate::session::Role::User)
         .count();
     chain.begin_turn();
-    let checkpoint = session.messages().len();
+    let mut checkpoint = session.messages().len();
     // A cancel from a previous turn must not stop this one.
     config.cancel.arm();
     // Consults spent within this turn, and what each one said. Both are
     // per-turn: the cap exists to bound one stuck episode, and the answers are
     // only relevant to the consult that follows them.
     let mut consulted: Vec<consult::Previous> = Vec::new();
+    // Each tier gets one chance to recover from a context-window overflow by
+    // compressing the session and retrying before spilling to a frontier tier.
+    let mut overflow_retried = false;
 
     loop {
         let (label, tier_id, outcome, counters) = {
@@ -1031,6 +1101,9 @@ async fn run_turn(
         // could silently drop one of them. The UI sums these into the turn's
         // total; this side only says who spent what.
         if let Some(spent) = usage_of(&outcome) {
+            if spent.prompt_tokens > 0 {
+                *last_prompt_tokens = Some(spent.prompt_tokens);
+            }
             let _ = events.send(AgentEvent::Spent {
                 tier: label.clone(),
                 usage: spent,
@@ -1062,6 +1135,31 @@ async fn run_turn(
                 return;
             }
             Attempt::Stuck(reason, _) => {
+                // A context-window overflow on a cheap/local tier is a memory
+                // problem, not a capability problem: compress the session and
+                // retry on the same tier before consulting or spilling to a
+                // frontier model.
+                if reason.is_context_overflow() && !overflow_retried {
+                    overflow_retried = true;
+                    session.truncate(checkpoint);
+                    chain.active().provider.forget_session();
+                    let before_tokens = session.estimated_tokens();
+                    let folded = session.fold_old_tool_results(1);
+                    let compacted = session.compact(1);
+                    if folded.happened() || compacted.happened() {
+                        *last_prompt_tokens = None;
+                        chain.forget_sessions();
+                        checkpoint = session.messages().len();
+                        let after_tokens = session.estimated_tokens();
+                        let _ = events.send(AgentEvent::Notice(format!(
+                            "context limit hit on {} — compressed history (~{before_tokens} → \
+                             ~{after_tokens} tokens) and retrying on the same tier",
+                            short(&label)
+                        )));
+                        continue;
+                    }
+                }
+
                 // Built here, before the move is decided, so the evidence is on
                 // record whether the turn is handed over, consulted about, or
                 // simply ends — and identical to what the log gets.
@@ -1179,6 +1277,8 @@ async fn run_turn(
 
                 match chain.escalate() {
                     Some(next) => {
+                        overflow_retried = false;
+                        *last_prompt_tokens = None;
                         let _ = events.send(AgentEvent::Escalated {
                             from,
                             to: next.label.clone(),
@@ -1194,6 +1294,7 @@ async fn run_turn(
                             Policy::Escalate,
                         );
                         compact_before_falling(session, chain, events);
+                        checkpoint = session.messages().len();
                     }
                     None => {
                         let _ = events.send(AgentEvent::Exhausted {
@@ -1383,6 +1484,83 @@ async fn try_consult(
     })
 }
 
+/// Proactively compress the session when it approaches the active tier's
+/// context window, using a two-stage strategy:
+/// 1. Elide bulky tool outputs from older turns (zero LLM cost, keeps dialogue
+///    intact).
+/// 2. If still above the high-water threshold, fold older turns into the
+///    cumulative ledger.
+fn maybe_auto_compact(
+    config: &AgentConfig,
+    session: &mut Session,
+    chain: &FallbackChain,
+    last_prompt_tokens: &mut Option<u64>,
+    events: &UnboundedSender<AgentEvent>,
+) {
+    if !config.auto_compact {
+        return;
+    }
+    let window = chain.active().context_window;
+    if window == 0 {
+        return;
+    }
+
+    let threshold = ((window as f64) * (config.auto_compact_at as f64)).round() as usize;
+    let estimated = session.estimated_tokens();
+    let effective = last_prompt_tokens
+        .map(|actual| (actual as usize).max(estimated))
+        .unwrap_or(estimated);
+    if effective < threshold {
+        return;
+    }
+
+    // Stage 1: fold bulky tool outputs from older turns first.
+    let fold = session.fold_old_tool_results(KEEP_TURNS);
+    let after_fold_tokens = session.estimated_tokens();
+    if fold.happened() && after_fold_tokens < threshold {
+        *last_prompt_tokens = None;
+        chain.forget_sessions();
+        let _ = events.send(AgentEvent::Notice(format!(
+            "auto-compressed: {}",
+            fold.summary()
+        )));
+        return;
+    }
+
+    // Stage 2: still over the threshold — fold older turns into the ledger.
+    let report = session.compact(KEEP_TURNS);
+    if report.happened() {
+        *last_prompt_tokens = None;
+        chain.forget_sessions();
+        let _ = events.send(AgentEvent::Notice(format!(
+            "auto-compressed: {} (~{} → ~{} tokens)",
+            if fold.happened() {
+                format!(
+                    "{} and compacted {} earlier turn{}",
+                    fold.summary(),
+                    report.dropped_turns,
+                    if report.dropped_turns == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "compacted {} earlier turn{}",
+                    report.dropped_turns,
+                    if report.dropped_turns == 1 { "" } else { "s" }
+                )
+            },
+            fold.chars_before / 4,
+            report.chars_after / 4,
+        )));
+    } else if fold.happened() {
+        *last_prompt_tokens = None;
+        chain.forget_sessions();
+        let _ = events.send(AgentEvent::Notice(format!(
+            "auto-compressed: {}",
+            fold.summary()
+        )));
+    }
+}
+
 /// Shrink the history when a tier is about to be abandoned, so the tier that
 /// takes over does not open with a large cold read.
 fn compact_before_falling(
@@ -1558,7 +1736,8 @@ async fn try_tier(
                 }
                 // The result goes back even when it is an error or a refusal, so the
                 // model can see what happened instead of retrying blindly.
-                session.push(ChatMessage::tool_result(call.id.clone(), outcome.content));
+                let capped = crate::agent::tools::cap_to(outcome.content, config.tool_output_chars);
+                session.push(ChatMessage::tool_result(call.id.clone(), capped));
             }
         }
 
@@ -2106,6 +2285,9 @@ mod tests {
             // write to. The tests that are about either set what they need.
             allow_shell: Vec::new(),
             origin: Origin::default(),
+            auto_compact: true,
+            auto_compact_at: crate::config::DEFAULT_AUTO_COMPACT_AT,
+            tool_output_chars: crate::config::DEFAULT_TOOL_OUTPUT_CHARS,
         }
     }
 
@@ -2126,6 +2308,9 @@ mod tests {
             // write to. The tests that are about either set what they need.
             allow_shell: Vec::new(),
             origin: Origin::default(),
+            auto_compact: true,
+            auto_compact_at: crate::config::DEFAULT_AUTO_COMPACT_AT,
+            tool_output_chars: crate::config::DEFAULT_TOOL_OUTPUT_CHARS,
         };
         (config, cancel)
     }
@@ -5328,6 +5513,7 @@ mod tests {
             session_id: "snap".to_string(),
             session_title: "hello".to_string(),
             session_named: false,
+            last_prompt_tokens: None,
         };
 
         let agent_config = AgentConfig {
@@ -5341,6 +5527,9 @@ mod tests {
             // write to. The tests that are about either set what they need.
             allow_shell: Vec::new(),
             origin: Origin::default(),
+            auto_compact: true,
+            auto_compact_at: crate::config::DEFAULT_AUTO_COMPACT_AT,
+            tool_output_chars: crate::config::DEFAULT_TOOL_OUTPUT_CHARS,
         };
         let file = snapshot(&agent_config, &state);
 
@@ -6449,6 +6638,147 @@ mod tests {
         assert_eq!(
             verdict.counters.timing.worst_allowance_ms, 50,
             "and it is the idle budget that measured it, not the first-token one"
+        );
+    }
+
+    #[tokio::test]
+    async fn proactive_auto_compression_shrinks_history_before_overflowing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let padding = "lots of context detail ".repeat(80);
+        let provider = ScriptedProvider::new(vec![
+            answer(&padding),
+            answer(&padding),
+            answer(&padding),
+            answer(&padding),
+            answer(&padding),
+            answer("final short answer"),
+        ]);
+
+        let mut tier = Tier::new("Local", "local-model", provider.clone(), Limits::default());
+        // Tight context window so auto-compression triggers within a few turns.
+        tier.context_window = 1_500;
+        let chain = FallbackChain::new(vec![tier], true).expect("chain");
+
+        let (tx, mut rx) = spawn(
+            config(dir.path(), DEFAULT_MAX_STEPS),
+            chain,
+            Arc::new(Registry::with_default_tools()),
+            Arc::new(AlwaysApprove::default()),
+        );
+
+        let mut notices = Vec::new();
+        for turn in 0..6 {
+            tx.send(Command::Prompt(format!("turn {turn}: {padding}")))
+                .expect("send");
+            let events = drain_from(&mut rx).await;
+            for event in events {
+                if let AgentEvent::Notice(msg) = event {
+                    notices.push(msg);
+                }
+            }
+        }
+
+        assert!(
+            notices.iter().any(|n| n.contains("auto-compressed")),
+            "expected proactive auto-compression notice, got: {notices:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_overflow_compresses_and_retries_on_the_same_tier_without_spilling() {
+        struct OverflowAboveMessages {
+            max_messages: usize,
+            padding: String,
+        }
+
+        #[async_trait]
+        impl Provider for OverflowAboveMessages {
+            fn describe(&self) -> String {
+                "overflow-test".to_string()
+            }
+
+            async fn stream(
+                &self,
+                request: ChatRequest,
+                events: UnboundedSender<StreamEvent>,
+            ) -> Result<TurnSummary, ProviderError> {
+                if request.messages.len() > self.max_messages {
+                    return Err(ProviderError::Rejected {
+                        target: "http://localhost:1234/v1/chat/completions".to_string(),
+                        detail: "HTTP 400: maximum context length exceeded".to_string(),
+                    });
+                }
+                let text = if request
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.content.contains("trigger overflow"))
+                {
+                    "recovered on cheap tier".to_string()
+                } else {
+                    self.padding.clone()
+                };
+                let _ = events.send(StreamEvent::Text(text.clone()));
+                Ok(TurnSummary {
+                    text,
+                    tool_calls: Vec::new(),
+                    stop_reason: Some("stop".to_string()),
+                    usage: None,
+                    session_id: None,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let padding = "historical context ".repeat(60);
+        let cheap: Arc<dyn Provider> = Arc::new(OverflowAboveMessages {
+            max_messages: 7,
+            padding: padding.clone(),
+        });
+        let frontier = ScriptedProvider::new(vec![answer("should never be spent")]);
+
+        let mut cheap_tier = Tier::new("Local", "local-model", cheap, Limits::default());
+        // Disable proactive compaction so we specifically exercise reactive overflow recovery.
+        cheap_tier.context_window = 0;
+        let frontier_tier = Tier::new("Grok", "grok-4.6", frontier, Limits::default());
+        let chain = FallbackChain::new(vec![cheap_tier, frontier_tier], true).expect("chain");
+
+        let (tx, mut rx) = spawn(
+            config(dir.path(), DEFAULT_MAX_STEPS),
+            chain,
+            Arc::new(Registry::with_default_tools()),
+            Arc::new(AlwaysApprove::default()),
+        );
+
+        for turn in 0..3 {
+            tx.send(Command::Prompt(format!("turn {turn}: {padding}")))
+                .expect("send");
+            let _ = drain_from(&mut rx).await;
+        }
+
+        tx.send(Command::Prompt("turn 3: trigger overflow".to_string()))
+            .expect("send");
+        let events = drain_from(&mut rx).await;
+
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Text(chunk) => Some(chunk.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "recovered on cheap tier");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Escalated { .. })),
+            "overflow should be recovered on the same tier instead of spilling: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::Notice(msg) if msg.contains("context limit hit")
+            )),
+            "expected a recovery notice: {events:?}"
         );
     }
 }

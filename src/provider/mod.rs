@@ -116,6 +116,28 @@ impl ProviderError {
     }
 }
 
+/// Shared classifier for context-length / token-limit rejection messages from
+/// local servers (llama.cpp, LM Studio, Ollama, vLLM) and hosted APIs.
+pub fn is_context_overflow_message(detail: &str) -> bool {
+    let text = detail.to_ascii_lowercase();
+    [
+        "context length",
+        "context_length_exceeded",
+        "maximum context",
+        "max_context",
+        "context window",
+        "token limit",
+        "too many tokens",
+        "exceeds the context",
+        "prompt is too long",
+        "input is too long",
+        "n_ctx",
+        "kv cache",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 /// A short, human reason for a failed request, without repeating the target.
 pub fn transport_reason(error: &reqwest::Error) -> String {
     if error.is_connect() {

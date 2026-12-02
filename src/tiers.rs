@@ -144,13 +144,17 @@ pub async fn build(
                 // judged by: a model on the LAN may need a minute to load weights
                 // before its first token, where a hosted one that is silent for
                 // half a minute is simply broken.
-                let limits = tier.limits.resolve(class_of(library, tier));
+                let class = class_of(library, tier);
+                let limits = tier.limits.resolve(class);
                 let provider = OpenAiProvider::new(tier.display_name(), settings.base_url, api_key);
                 let label = provider.describe();
                 let mut built =
                     Tier::with_id(tier.id.clone(), label, model, Arc::new(provider), limits);
                 built.on_stuck = tier.on_stuck;
                 built.consults_per_turn = tier.consults_per_turn;
+                built.context_window = tier
+                    .context_window
+                    .unwrap_or_else(|| class.default_context_window());
                 tiers.push(built);
             }
             TierKind::Cli => {
@@ -173,11 +177,15 @@ pub async fn build(
                 // first line of output includes the harness starting up. That is
                 // slow for reasons a local server is not, so it keeps the hosted
                 // numbers rather than getting the local model's patience.
-                let limits = tier.limits.resolve(class_of(library, tier));
+                let class = class_of(library, tier);
+                let limits = tier.limits.resolve(class);
                 let mut built =
                     Tier::with_id(tier.id.clone(), label, model, Arc::new(provider), limits);
                 built.on_stuck = tier.on_stuck;
                 built.consults_per_turn = tier.consults_per_turn;
+                built.context_window = tier
+                    .context_window
+                    .unwrap_or_else(|| class.default_context_window());
                 tiers.push(built);
             }
         }

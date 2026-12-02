@@ -777,6 +777,7 @@ fn make_tier(
         // value depends on the model and the answer.
         on_stuck: OnStuck::default(),
         consults_per_turn: crate::config::DEFAULT_CONSULTS_PER_TURN,
+        context_window: None,
         // No overrides: the tier's class decides the timeouts, so a local server
         // found running gets the patience a local server needs without the wizard
         // knowing anything about it.

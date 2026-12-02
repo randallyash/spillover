@@ -6,10 +6,35 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Proactive two-stage auto-compression.** When a session crosses the active
+  tier's context high-water mark (default 75% of `context_window`, configurable
+  via `[general] auto_compact`, `auto_compact_at`, and per-tier
+  `context_window`), spill first elides bulky tool outputs from older turns into
+  one-line stubs, then folds older turns into a cumulative ledger if still over
+  budget. `/context` now shows context budget utilization.
+- **Context-overflow recovery on the same tier.** When a local or cheap tier
+  rejects a request for exceeding its context window, spill compresses history
+  and retries on that same tier before consulting or spilling to a frontier
+  model.
+
 ### Changed
 
 - **The AUR recipe names 0.4.0, with that release's checksums.** Same two-step
   as before: the version pin and the sums cannot land in one commit.
+- **Token-conscious tool output caps with head+tail truncation.** Default tool
+  output cap lowered from 40k to 16k characters (configurable via
+  `[general] tool_output_chars`) and switched from head-only to head+tail
+  truncation so compiler errors and test summaries at the end survive. Tightened
+  default `read_file` (500 lines), `grep` (100 matches), `glob` (200), and
+  `list_dir` (200) caps.
+
+### Fixed
+
+- **Cumulative session compaction.** Repeated compactions now carry forward
+  earlier ledger entries (bounded to the newest 40 entries) instead of dropping
+  the previous compaction's ledger.
 
 ## [0.4.0] - 2026-09-15
 
