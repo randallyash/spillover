@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-02
 
 ### Added
 
@@ -969,6 +969,7 @@ First release. Everything below is new.
   [`randallyash/spillover`](https://github.com/randallyash/homebrew-spillover)
   tap, so `brew install randallyash/spillover/spill` works.
 
+[0.5.0]: https://github.com/randallyash/spillover/releases/tag/v0.5.0
 [0.4.0]: https://github.com/randallyash/spillover/releases/tag/v0.4.0
 [0.3.0]: https://github.com/randallyash/spillover/releases/tag/v0.3.0
 [0.1.2]: https://github.com/randallyash/spillover/releases/tag/v0.1.2
