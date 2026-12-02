@@ -30,3 +30,8 @@ install-updater = false
 # until both are in place.
 tap = "randallyash/homebrew-spillover"
 publish-jobs = ["homebrew"]
+
+[dist.github-custom-runners]
+# cargo-dist 0.32.0 defaults aarch64-apple-darwin to macos-14, which GitHub
+# Actions has retired.
+aarch64-apple-darwin = "macos-latest"
